@@ -1,0 +1,123 @@
+name: Build OpenCV CUDA Wheels (Ubuntu only)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  # ====================== AMD64 / Ubuntu 24.04 / CUDA 13.0 ======================
+  ubuntu24-amd64-cuda13:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    env:
+      # Erzwingt NumPy 1.26.4 in allen pip-Resolvern
+      PIP_CONSTRAINT: constraints.txt
+      # OpenCV Build-Flags
+      ENABLE_CONTRIB: "1"
+      ENABLE_HEADLESS: "1"
+      CMAKE_ARGS: >-
+        -G Ninja
+        -DWITH_CUDA=ON
+        -DOPENCV_DNN_CUDA=ON
+        -DWITH_FFMPEG=ON
+        -DOPENCV_FFMPEG_USE_FIND_PACKAGE=ON
+        -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF
+        -DCMAKE_BUILD_TYPE=Release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: System-Deps
+        run: |
+          set -eux
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git build-essential cmake ninja-build pkg-config curl ca-certificates \
+            yasm nasm libssl-dev \
+            python3.11 python3.11-venv python3.11-dev
+          # FFmpeg 6.1.1 (Ubuntu 24.04) inkl. Dev-Headern
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libswresample-dev libavfilter-dev
+          ffmpeg -version | head -n 1
+
+      - name: Python venv + NumPy 1.26.4
+        run: |
+          set -eux
+          python3.11 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install -U pip wheel setuptools scikit-build
+          pip install numpy==1.26.4
+
+      - name: Wheel bauen (amd64)
+        run: |
+          set -eux
+          . .venv/bin/activate
+          # Build des aktuellen Repos (opencv-python-*-Wheels)
+          python -m pip wheel . --no-deps -w dist/
+
+      - name: Artefakte zeigen
+        run: ls -alh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencv-cuda-ubuntu24-amd64
+          path: dist/*.whl
+
+  # ====================== Jetson / Ubuntu 22.04 / ARM64 / CUDA 12.x ======================
+  # Jetson (AGX Orin) läuft JetPack 6.x => CUDA 12.x. Cross-Build im ARM64-Container.
+  jetson22-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-qemu-action@v3
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build im ARM64 CUDA-Dev-Container (Ubuntu 22.04 + CUDA 12.8)
+        run: |
+          set -eux
+          docker run --platform linux/arm64/v8 --rm \
+            -v "$PWD":/work -w /work \
+            nvidia/cuda:12.8.1-devel-ubuntu22.04 \
+            bash -lc '
+              set -eux
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                git build-essential cmake ninja-build pkg-config curl ca-certificates \
+                yasm nasm python3.10 python3.10-venv python3.10-dev libssl-dev
+
+              # FFmpeg 6.1.1 selbst bauen (22.04 liefert sonst 4.4)
+              curl -LO https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
+              tar -xf ffmpeg-6.1.1.tar.xz
+              cd ffmpeg-6.1.1
+              ./configure --prefix=/usr/local \
+                          --disable-debug --disable-doc \
+                          --enable-shared --enable-pic
+              make -j"$(nproc)"
+              make install
+              ldconfig
+              /usr/local/bin/ffmpeg -version | head -n 1
+
+              cd /work
+              python3.10 -m venv .venv
+              . .venv/bin/activate
+              python -m pip install -U pip wheel setuptools scikit-build
+              pip install numpy==1.26.4
+
+              export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+              export ENABLE_CONTRIB=1
+              export ENABLE_HEADLESS=1
+              export CMAKE_ARGS="-G Ninja -DWITH_CUDA=ON -DOPENCV_DNN_CUDA=ON -DWITH_FFMPEG=ON -DOPENCV_FFMPEG_USE_FIND_PACKAGE=ON -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release"
+
+              python -m pip wheel . --no-deps -w dist_arm64/
+            '
+
+      - name: Artefakte zeigen
+        run: ls -alh dist_arm64/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencv-cuda-jetson22-arm64
+          path: dist_arm64/*.whl
